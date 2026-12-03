@@ -15,7 +15,11 @@ import {
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { horizontalListSortingStrategy, SortableContext } from "@dnd-kit/sortable";
-import type { BrowserViewScreenshotSurfacePreparePayload, GitChangeSourceId } from "@zcode/shared";
+import {
+  isRemoteWorkspaceIdentity,
+  type BrowserViewScreenshotSurfacePreparePayload,
+  type GitChangeSourceId,
+} from "@zcode/shared";
 import { FileManagerPane } from "@/WorkspaceFileTree.js";
 import type { FileManagerTarget } from "@/lib/workspaceSidePane.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
@@ -23,6 +27,12 @@ import { composerScopeKey, resolveComposerScope } from "@/v4/composer/composerDr
 import { SidePaneTerminalPane } from "@/SidePaneTerminalPane.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { WorkspaceSidePaneToggleButton } from "@/WorkspaceSidePaneToggleButton.js";
+import {
+  SIDE_PANE_FULL_VIEW_CONVERSATION_TAB_VALUE,
+  SidePaneFullViewConversationTab,
+  SidePaneFullViewToggleButton,
+  type SidePaneFullViewSurface,
+} from "@/side-pane-full-view/index.js";
 import { DesktopWindowControls } from "@/DesktopWindowControls.js";
 import { BrowserUseSidePaneContent } from "@/browser-use/BrowserUseSidePaneContent.js";
 import { BrowserSitePermissionsPage } from "@/browser-use/BrowserSitePermissionsPage.js";
@@ -51,11 +61,18 @@ import { SelectionSideChatPane } from "@/app-shell/SelectionSideChatPane.js";
 import { BackgroundBashOutputSidePane } from "@/app-shell/BackgroundBashOutputSidePane.js";
 import { PlanDetailSidePane } from "@/app-shell/PlanDetailSidePane.js";
 import {
+  usePluginUiPaneTarget,
   PluginUiLauncherItems,
   PluginUiSidePane,
   SidePaneLauncherRow,
+  useMarketPluginUi,
   useOpenPluginUi,
 } from "@/plugin-ui/index.js";
+import {
+  ExtensionLauncherSection,
+  ExtensionLogsPane,
+  ExtensionViewPane,
+} from "@/extension-slots/index.js";
 import { WorkflowRunSidePane } from "@/app-shell/WorkflowRunSidePane.js";
 import { WorkflowRunDirectorySidePane } from "@/app-shell/WorkflowRunDirectorySidePane.js";
 import { WorkflowActorSessionSidePane } from "@/app-shell/WorkflowActorSessionSidePane.js";
@@ -66,13 +83,11 @@ import {
   SidePaneTabDragOverlay,
   SortableSidePaneTabTrigger,
 } from "@/app-shell/SidePaneTabTrigger.js";
-import {
-  resolveSidePaneTabsOverflow,
-  SIDE_PANE_DEFAULT_EXPANDED_RATIO,
-} from "@/app-shell/sidePaneLayout.js";
+import { resolveSidePaneTabsOverflow } from "@/app-shell/sidePaneLayout.js";
 import {
   resolveAnimatedSidePanePanelLayout,
   resolveOpenTabLauncherItemIds,
+  SITES_PLUGIN_ID,
   shouldOfferSelectionSideConversation,
   shouldRenderPreviewPaneHeavyContent,
   type OpenTabLauncherItemId,
@@ -106,6 +121,7 @@ import {
   ChevronRightIcon,
   FileDiffIcon,
   FolderOpenIcon,
+  EarthIcon,
   GlobeIcon,
   MessageSquareTextIcon,
   PlusIcon,
@@ -113,7 +129,6 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-const SIDE_PANE_CONTENT_WIDTH_LOCK_DURATION_MS = 200;
 const PREVIEW_PANE_RESIZE_SETTLE_DELAY_MS = 220;
 type TabsScrollMaskEdges = {
   left: boolean;
@@ -302,6 +317,7 @@ export function AnimatedSidePanePanel({
   isBrowserOpen,
   supportsEmbeddedBrowser = true,
   workspaceAbsPath,
+  taskCwd,
   workspaceIdentity,
   workspaceRemoteSessionId,
   activeTaskId,
@@ -332,6 +348,7 @@ export function AnimatedSidePanePanel({
   onOpenDeveloperTools,
   onOpenFileManager,
   onNavigateFileManager,
+  onCodeViewerFocusRequestApplied,
   onOpenPluginMarket,
   onCreateTask,
   onOpenTerminalTab,
@@ -357,6 +374,9 @@ export function AnimatedSidePanePanel({
   showWindowControls,
   onCloseSidePane,
   toggleSidePaneShortcutLabel,
+  fullViewToggle,
+  fullView = null,
+  fullViewSlotRef,
   mobileOverlay = false,
   mobileStacked = false,
 }: {
@@ -366,6 +386,18 @@ export function AnimatedSidePanePanel({
   showWindowControls?: boolean;
   onCloseSidePane?: () => void;
   toggleSidePaneShortcutLabel?: string;
+  /** 桌面端「进入 / 退出完整视图」按钮；缺省不渲染（Web、手机远控）。 */
+  fullViewToggle?: { active: boolean; onToggle: () => void; shortcutLabel?: string };
+  /** 完整视图生效时的 tab 栏状态（spec：docs/ui/side-pane-full-view.md）。 */
+  fullView?: {
+    surface: SidePaneFullViewSurface;
+    conversationTitle: string;
+    /** 侧栏收起时为左上角浮层按钮组留出的左侧留白（与 WorkspaceHeader 同一规则）。 */
+    leadingInsetClassName?: string | false;
+    onSelectSurface: (surface: SidePaneFullViewSurface) => void;
+  } | null;
+  /** 面板内容区（tab 栏下方），完整视图的对话宿主按它定位。 */
+  fullViewSlotRef?: (element: HTMLDivElement | null) => void;
   isDesktop?: boolean;
   isWindowsDesktop?: boolean;
   isMacDesktop?: boolean;
@@ -375,6 +407,8 @@ export function AnimatedSidePanePanel({
   isBrowserOpen: boolean;
   supportsEmbeddedBrowser?: boolean;
   workspaceAbsPath: string;
+  /** 当前任务的 cwd；worktree 任务不是 workspace 目录（docs/git/worktree.md §3.7）。 */
+  taskCwd?: string;
   workspaceIdentity?: string;
   workspaceRemoteSessionId?: string;
   activeTaskId: string | null;
@@ -407,6 +441,7 @@ export function AnimatedSidePanePanel({
   onOpenDeveloperTools: () => void;
   onOpenFileManager: (target?: FileManagerTarget) => void;
   onNavigateFileManager: (tabId: string, source: CodeViewerSource) => void;
+  onCodeViewerFocusRequestApplied: (tabId: string, requestId: string) => void;
   onOpenPluginMarket?: () => void;
   onCreateTask?: (request?: CreateTaskRequest) => void;
   onOpenTerminalTab: () => void;
@@ -435,7 +470,15 @@ export function AnimatedSidePanePanel({
   mobileStacked?: boolean;
 }) {
   const onOpenPluginUi = useOpenPluginUi();
-  const { intl } = useZCodeIntl();
+  const pluginUiTarget = usePluginUiPaneTarget({
+    workspacePath: workspaceAbsPath,
+    workspaceIdentity,
+    remoteSessionId: workspaceRemoteSessionId ?? undefined,
+    sessionId: activeTaskId,
+  });
+  const pluginUiWorkspaceKey =
+    pluginUiTarget.workspaceIdentity?.trim() || pluginUiTarget.workspacePath;
+  const { intl, locale } = useZCodeIntl();
   const isOfficeMode = useIsOfficeMode();
   const developerToolsEnabled = useDeveloperToolsVisibility();
   const isMobileTextInputViewport = useIsMobileTextInputViewport();
@@ -462,13 +505,25 @@ export function AnimatedSidePanePanel({
       getVisibleSidePaneTabs(tabs, {
         workspaceKey,
         ownerTaskId: sidePaneOwnerId,
+        pluginUiSessionId: pluginUiTarget.sessionId,
+        pluginUiWorkspaceKey,
       }),
-    [sidePaneOwnerId, tabs, workspaceKey],
+    [sidePaneOwnerId, tabs, workspaceKey, pluginUiTarget.sessionId, pluginUiWorkspaceKey],
   );
+  // 「当前对话」与标签栏可见性共用 scope 判定；后台对话的 guest 据此由 main 静音。
+  const currentTaskTabIds = useMemo(() => new Set(visibleTabs.map((tab) => tab.id)), [visibleTabs]);
   const activeTabId = sidePaneState?.activeTabId ?? "";
   const visibleActiveTabId = visibleTabs.some((tab) => tab.id === activeTabId)
     ? activeTabId
     : (visibleTabs.at(-1)?.id ?? "");
+  // 完整视图切到对话 tab 时，面板内容全部视为未选中：对话宿主覆盖内容区，webview / 终端不再自认可见。
+  const contentActiveTabId = fullView?.surface === "conversation" ? "" : visibleActiveTabId;
+  // 面板 tab trigger 在 pointerdown 上阻止了默认行为，Radix 收不到 mousedown，不会走 onValueChange；
+  // 所有激活面板 tab 的入口都必须经过这里，才能把完整视图切回面板 surface。
+  const activateSidePaneTab = (tabId: string) => {
+    fullView?.onSelectSurface("side-pane");
+    onActivateTab(tabId);
+  };
   const [marketReturnTarget, setMarketReturnTarget] = useState<{
     workspaceKey: string;
     ownerId: string | null;
@@ -482,7 +537,6 @@ export function AnimatedSidePanePanel({
   const hasVisibleTabs = visibleTabs.length > 0;
   const tabsScrollViewportRef = useRef<HTMLDivElement | null>(null);
   const tabsScrollContentRef = useRef<HTMLDivElement | null>(null);
-  const [lockedContentWidthPx, setLockedContentWidthPx] = useState<number | null>(null);
   const shouldMountContent = shouldMountSidePaneContent(isVisible, tabs);
   const [hasRenderedSidePane, setHasRenderedSidePane] = useState(shouldMountContent);
   const [isTabsOverflowing, setIsTabsOverflowing] = useState(false);
@@ -496,14 +550,23 @@ export function AnimatedSidePanePanel({
     hasRenderedSidePane,
   );
   const isWindowResizeSettling = useWindowResizeSettling(hasRenderedSidePane);
-  const widthUnlockTimerRef = useRef<number | null>(null);
-  const previousIsVisibleRef = useRef(isVisible);
   const panelLayout = resolveAnimatedSidePanePanelLayout({ mobileOverlay });
   const hasReviewTab = visibleTabs.some((tab) => tab.type === "git");
   const canOpenSelectionSideConversation = shouldOfferSelectionSideConversation({
     activeTaskId,
     isMobileTextInputViewport,
     mobileOverlay,
+  });
+  // Sites 面板是会话级 UI 插件，和辅助对话同样需要正式会话；远端工作区不支持插件面板。
+  const canOpenSites =
+    canOpenSelectionSideConversation &&
+    !workspaceRemoteSessionId &&
+    !isRemoteWorkspaceIdentity(workspaceIdentity ?? "");
+  const sitesPluginUi = useMarketPluginUi({
+    workspacePath: workspaceAbsPath,
+    workspaceIdentity,
+    remoteSessionId: workspaceRemoteSessionId ?? null,
+    sessionId: activeTaskId,
   });
   const tabDragSensors = useSensors(
     useSensor(PointerSensor, {
@@ -531,75 +594,13 @@ export function AnimatedSidePanePanel({
     setDraggingTabId(null);
   };
 
-  const readInitialExpandedContentWidthPx = () => {
-    const panelElement = panelElementRef.current;
-    const panelGroupElement = panelElement?.parentElement;
-    const panelGroupWidthPx = Math.round(panelGroupElement?.getBoundingClientRect().width ?? 0);
-
-    if (!Number.isFinite(panelGroupWidthPx) || panelGroupWidthPx <= 0) {
-      return null;
-    }
-
-    return Math.round(panelGroupWidthPx * SIDE_PANE_DEFAULT_EXPANDED_RATIO);
-  };
-
   useEffect(() => {
     if (shouldMountContent) {
-      // side pane 收起动画原本依赖外层 panel 的 opacity/flex-grow 过渡，
-      // 但这里之前把内容写成 `isVisible && sidePaneState ? ... : null`，
-      // 一收起就会先把 Tabs/Git/Browser 整块卸载，动画还没走完内容就没了。
-      // 改成首次打开后保持挂载，后续收起只隐藏不卸载，这样动画和内部状态都能一起保留。
+      // 收起时不能卸载 Tabs/Git/Browser，否则再次打开会丢失内容状态并重复初始化。
+      // 尺寸过渡期间也保留实例，避免内容先消失、恢复后重复初始化。
       setHasRenderedSidePane(true);
     }
   }, [shouldMountContent]);
-
-  useEffect(() => {
-    const previousIsVisible = previousIsVisibleRef.current;
-    previousIsVisibleRef.current = isVisible;
-
-    if (widthUnlockTimerRef.current !== null) {
-      window.clearTimeout(widthUnlockTimerRef.current);
-      widthUnlockTimerRef.current = null;
-    }
-
-    if (previousIsVisible && !isVisible) {
-      const currentPanelWidthPx = Math.round(
-        panelElementRef.current?.getBoundingClientRect().width ?? 0,
-      );
-      // side pane 收起时内容层会跟着外层 panel 一起参与过渡，
-      // 这里在收起前锁住当前像素宽度，避免内部 Tabs/Git/Browser 先重新排版后再淡出。
-      setLockedContentWidthPx(currentPanelWidthPx > 0 ? currentPanelWidthPx : null);
-      return;
-    }
-
-    if (!previousIsVisible && isVisible) {
-      // 首次展开没有“上一次收起前宽度”可复用，内容会先以 0 宽度参与布局再被撑开。
-      // 这里用 PanelGroup 的真实像素宽度换算默认展开宽度，先给内容层一个接近最终态的锁宽；
-      // 等 200ms 过渡结束后再移除固定宽度，恢复成普通自适应布局。
-      setLockedContentWidthPx(
-        (currentWidthPx) => currentWidthPx ?? readInitialExpandedContentWidthPx(),
-      );
-      widthUnlockTimerRef.current = window.setTimeout(() => {
-        setLockedContentWidthPx(null);
-        widthUnlockTimerRef.current = null;
-      }, SIDE_PANE_CONTENT_WIDTH_LOCK_DURATION_MS);
-    }
-  }, [isVisible, panelElementRef]);
-
-  useEffect(() => {
-    return () => {
-      if (widthUnlockTimerRef.current !== null) {
-        window.clearTimeout(widthUnlockTimerRef.current);
-      }
-    };
-  }, []);
-
-  const lockedContentStyle: CSSProperties | undefined =
-    lockedContentWidthPx !== null
-      ? {
-          width: `${lockedContentWidthPx}px`,
-        }
-      : undefined;
 
   useEffect(() => {
     const viewport = tabsScrollViewportRef.current;
@@ -741,12 +742,22 @@ export function AnimatedSidePanePanel({
       data-side-pane-add-trigger
       data-side-pane-add-tab-trigger=""
       aria-label={intl.formatMessage({ id: "sidePane.addTab" })}
-      onClick={onOpenNewTab}
+      onClick={() => {
+        fullView?.onSelectSurface("side-pane");
+        onOpenNewTab();
+      }}
     >
       <PlusIcon className="size-4" />
     </Button>
   );
   const openTabLauncherItemById: Record<OpenTabLauncherItemId, OpenTabLauncherItem> = {
+    sites: {
+      id: "sites",
+      label: intl.formatMessage({ id: "sidePane.sites" }),
+      description: intl.formatMessage({ id: "sidePane.launcher.sites" }),
+      icon: EarthIcon,
+      onOpen: () => void sitesPluginUi.open(SITES_PLUGIN_ID),
+    },
     "selection-side-conversation": {
       id: "selection-side-conversation",
       label: intl.formatMessage({ id: "sidePane.selectionChat" }),
@@ -792,6 +803,7 @@ export function AnimatedSidePanePanel({
   };
   const openTabLauncherItems: OpenTabLauncherItem[] = resolveOpenTabLauncherItemIds({
     canOpenSelectionSideConversation,
+    canOpenSites,
     developerToolsEnabled,
     hasReviewTab,
     supportsEmbeddedBrowser,
@@ -801,6 +813,13 @@ export function AnimatedSidePanePanel({
   const closeSidePaneButton =
     isVisible && !mobileOverlay && onCloseSidePane ? (
       <div className="flex shrink-0 items-center gap-0.5 [app-region:no-drag]">
+        {fullViewToggle ? (
+          <SidePaneFullViewToggleButton
+            active={fullViewToggle.active}
+            onToggle={fullViewToggle.onToggle}
+            shortcutLabel={fullViewToggle.shortcutLabel}
+          />
+        ) : null}
         <WorkspaceSidePaneToggleButton
           isSidePaneOpen
           onToggleSidePane={onCloseSidePane}
@@ -829,8 +848,8 @@ export function AnimatedSidePanePanel({
               />
             ))}
           </div>
-          {/* 空会话暂不支持应用插件，连同分区入口一起隐藏。 */}
-          {activeTaskId ? (
+          {/* 草稿已有真实预热 session；按正式 task 判断会隐藏整个插件入口。 */}
+          {pluginUiTarget.sessionId ? (
             <>
               <div aria-hidden="true" className="my-4 h-px w-24 self-center bg-border" />
               <section className="min-w-0" data-testid="side-pane-ui-recommendations">
@@ -861,10 +880,11 @@ export function AnimatedSidePanePanel({
                 <div className="mt-2 grid min-w-0 grid-cols-1 gap-x-8 gap-y-1 @min-[36rem]/launcher:grid-cols-2">
                   {onOpenPluginUi ? (
                     <PluginUiLauncherItems
-                      workspacePath={workspaceAbsPath}
-                      workspaceIdentity={workspaceIdentity}
-                      remoteSessionId={workspaceRemoteSessionId}
-                      sessionId={activeTaskId}
+                      workspacePath={pluginUiTarget.workspacePath}
+                      workspaceIdentity={pluginUiTarget.workspaceIdentity}
+                      remoteSessionId={pluginUiTarget.remoteSessionId ?? undefined}
+                      sessionId={pluginUiTarget.sessionId}
+                      paneId={pluginUiTarget.paneId}
                       onOpenPluginUi={onOpenPluginUi}
                     />
                   ) : null}
@@ -872,6 +892,11 @@ export function AnimatedSidePanePanel({
               </section>
             </>
           ) : null}
+          {/* 扩展分区不依赖会话（docs/plugins/extension-host.md §6）；没有要显示的行时不渲染。 */}
+          <ExtensionLauncherSection
+            workspacePath={pluginUiTarget.workspacePath}
+            workspaceIdentity={pluginUiTarget.workspaceIdentity}
+          />
         </div>
       </div>
     </div>
@@ -907,6 +932,7 @@ export function AnimatedSidePanePanel({
         developerToolsTitle: intl.formatMessage({
           id: "developerTools.title",
         }),
+        extensionLogsTitle: intl.formatMessage({ id: "extensions.logs.title" }),
         browserPermissionsTitle: intl.formatMessage({
           id: "browser.permission.settings",
         }),
@@ -924,8 +950,9 @@ export function AnimatedSidePanePanel({
         workflowActorTitle: intl.formatMessage({ id: "sidePane.workflowActor" }),
         workflowScriptTitle: intl.formatMessage({ id: "sidePane.workflowScript" }),
         workflowArtifactTitle: intl.formatMessage({ id: "sidePane.workflowArtifact" }),
+        locale,
       }}
-      onActivateTab={onActivateTab}
+      onActivateTab={activateSidePaneTab}
       onCloseTab={onCloseTab}
       onReopenClosedTab={onReopenClosedTab}
     />
@@ -941,12 +968,23 @@ export function AnimatedSidePanePanel({
       className={cn(
         // 独立外框放在内容层：关闭仍保留 Browser Guest 和 tab 实例，不改变面板持久化边界。
         "h-full overflow-hidden bg-background",
+        // 开关动画期间保持内容展开宽度；截图、完整视图和手机布局仍由各自宿主定尺寸。
+        !mobileOverlay &&
+          !mobileStacked &&
+          !fullView &&
+          !isScreenshotSurfaceActive &&
+          "w-[var(--side-pane-content-width,100%)]",
         !mobileOverlay && frameClassName,
+        !mobileOverlay && "border-[0.5px] shadow-xs",
         mobileStacked && "max-md:rounded-none max-md:border-0",
         mobileOverlay && "min-w-0",
         mobileStacked && "max-md:!w-full",
+        // 完整视图：相对外层 PanelGroup 铺满整行，库管理的 panel 宽度保持不变。
+        // 修复原因：插件 UI 页面挂在 body 末尾的 fixed 停靠层（无 z-index）里，外框曾用 z-10
+        // 把不透明背景画在它上面，插件 tab 显示为空白。对话列内容都在 z-30 的宿主里，
+        // 外框只需 z-0 建立自己的层叠上下文，按 DOM 顺序排在停靠层之下。
+        fullView && "absolute inset-0 z-0",
       )}
-      style={mobileOverlay ? undefined : lockedContentStyle}
     >
       <ScopedErrorBoundary
         scope="workspace-side-pane"
@@ -954,25 +992,36 @@ export function AnimatedSidePanePanel({
         variant="panel"
         className="h-full"
       >
-        {hasRenderedSidePane && sidePaneState ? (
+        {hasRenderedSidePane && (sidePaneState || fullView) ? (
           <>
             {/* 收起或切换对话时保留其他对话的内容挂载，避免丢失辅助对话草稿和引用。
                 展开后的空标签集合由 useAppPanels 统一补建「新标签页」。 */}
             <div
               className={cn(
                 "h-full min-h-0",
-                !hasVisibleTabs && !screenshotSurfaceRequest && "hidden",
+                !hasVisibleTabs && !screenshotSurfaceRequest && !fullView && "hidden",
               )}
             >
               <Tabs
-                value={visibleActiveTabId}
-                onValueChange={onActivateTab}
+                value={
+                  fullView?.surface === "conversation"
+                    ? SIDE_PANE_FULL_VIEW_CONVERSATION_TAB_VALUE
+                    : visibleActiveTabId
+                }
+                onValueChange={(value) => {
+                  if (fullView && value === SIDE_PANE_FULL_VIEW_CONVERSATION_TAB_VALUE) {
+                    fullView.onSelectSurface("conversation");
+                    return;
+                  }
+                  activateSidePaneTab(value);
+                }}
                 className="relative h-full gap-0"
               >
                 <TabsList
                   style={mobileOverlay ? undefined : captionControlsStyle}
                   className={cn(
                     "flex justify-start w-full rounded-none p-0 border-0 border-b border-border/50 bg-transparent shadow-none !h-12 overflow-hidden",
+                    fullView?.leadingInsetClassName,
                     // 独立面板将标签栏移至窗口顶部，需补充窗口拖拽区域；标签和按钮仍处理自身交互。
                     isDesktop &&
                       !mobileOverlay &&
@@ -984,6 +1033,14 @@ export function AnimatedSidePanePanel({
                     <div className="flex h-full shrink-0 items-center p-2">
                       {sidePaneTabOverview}
                     </div>
+                    {fullView ? (
+                      <div className="flex h-full shrink-0 items-center pr-1">
+                        <SidePaneFullViewConversationTab
+                          title={fullView.conversationTitle}
+                          isActive={fullView.surface === "conversation"}
+                        />
+                      </div>
+                    ) : null}
                     <DndContext
                       sensors={tabDragSensors}
                       collisionDetection={closestCenter}
@@ -1019,7 +1076,7 @@ export function AnimatedSidePanePanel({
                             strategy={horizontalListSortingStrategy}
                           >
                             {visibleTabs.map((tab) => {
-                              const title = getSidePaneTabTitle(tab, intl.formatMessage);
+                              const title = getSidePaneTabTitle(tab, intl.formatMessage, locale);
                               return (
                                 <SortableSidePaneTabTrigger
                                   key={tab.id}
@@ -1041,8 +1098,8 @@ export function AnimatedSidePanePanel({
                                   diffBadgeLabel={intl.formatMessage({
                                     id: "diff.title",
                                   })}
-                                  isActive={tab.id === visibleActiveTabId}
-                                  onActivateTab={onActivateTab}
+                                  isActive={tab.id === contentActiveTabId}
+                                  onActivateTab={activateSidePaneTab}
                                   onCloseTab={onCloseTab}
                                   onCloseOtherTabs={onCloseOtherTabs}
                                   onCloseAllTabs={onCloseAllTabs}
@@ -1058,7 +1115,7 @@ export function AnimatedSidePanePanel({
                         {draggingTab ? (
                           <SidePaneTabDragOverlay
                             tab={draggingTab}
-                            title={getSidePaneTabTitle(draggingTab, intl.formatMessage)}
+                            title={getSidePaneTabTitle(draggingTab, intl.formatMessage, locale)}
                             diffBadgeLabel={intl.formatMessage({
                               id: "diff.title",
                             })}
@@ -1083,7 +1140,14 @@ export function AnimatedSidePanePanel({
                 */}
                 </TabsList>
 
-                <div className={cn("relative min-h-0 flex-1 isolate", mobileOverlay && "min-w-0")}>
+                <div
+                  ref={mobileOverlay ? undefined : fullViewSlotRef}
+                  data-side-pane-content-slot=""
+                  className={cn("relative min-h-0 flex-1 isolate", mobileOverlay && "min-w-0")}
+                >
+                  {fullView && !hasVisibleTabs ? (
+                    <div className="absolute inset-0 z-10">{openTabLauncher}</div>
+                  ) : null}
                   {tabs.map((tab) => {
                     if (
                       (tab.type === "browser" || tab.type === "browser-use") &&
@@ -1098,13 +1162,18 @@ export function AnimatedSidePanePanel({
                           tab={tab}
                           onOpenPermissionSettings={onOpenBrowserPermissionSettings}
                           isPanelVisible={isVisible}
-                          isSelected={tab.id === visibleActiveTabId}
-                          isCurrentTask={tab.sessionId === sidePaneOwnerId}
+                          isSelected={tab.id === contentActiveTabId}
+                          isCurrentTask={currentTaskTabIds.has(tab.id)}
                           screenshotSurfaceRequest={
                             screenshotSurfaceTab?.id === tab.id ? screenshotSurfaceRequest : null
                           }
                           // restoring guest 的完整 history 由 main 在 did-attach 后写入；
                           // renderer 同时消费 initialUrl 会抢先提交导航，使 Chromium 拒绝 restore。
+                          automaticRestoreUrl={
+                            tab.residency === "restoring"
+                              ? (browserRestoreUrls[tab.id] ?? tab.restoreUrl ?? undefined)
+                              : undefined
+                          }
                           initialUrl={
                             tab.residency === "restoring" ? undefined : browserRestoreUrls[tab.id]
                           }
@@ -1131,13 +1200,13 @@ export function AnimatedSidePanePanel({
                         {tab.type === "bash-output" ? (
                           <BackgroundBashOutputSidePane
                             tab={tab}
-                            visible={isVisible && tab.id === visibleActiveTabId}
+                            visible={isVisible && tab.id === contentActiveTabId}
                             onOpenCodeViewer={onOpenCodeViewer}
                           />
                         ) : tab.type === "subagent-session" ? (
                           <SubagentSessionSidePane
                             tab={tab}
-                            focused={isVisible && tab.id === visibleActiveTabId}
+                            focused={isVisible && tab.id === contentActiveTabId}
                             compactForRemoteControl={mobileOverlay}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
@@ -1153,7 +1222,7 @@ export function AnimatedSidePanePanel({
                         ) : tab.type === "selection-side-chat" ? (
                           <SelectionSideChatPane
                             tab={tab}
-                            focused={isVisible && tab.id === visibleActiveTabId}
+                            focused={isVisible && tab.id === contentActiveTabId}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
                             onOpenFileLink={onOpenFileLink}
@@ -1162,10 +1231,20 @@ export function AnimatedSidePanePanel({
                         ) : tab.type === "plugin-ui" ? (
                           <PluginUiSidePane
                             tab={tab}
-                            visible={isVisible && tab.id === visibleActiveTabId}
+                            visible={isVisible && tab.id === contentActiveTabId}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onCloseTab={onCloseTab}
                           />
+                        ) : tab.type === "extension-view" ? (
+                          // 实例作用域跟随侧栏当前目标（焦点窗格的会话，草稿为预热会话）。
+                          <ExtensionViewPane
+                            tab={tab}
+                            visible={isVisible && tab.id === contentActiveTabId}
+                            target={pluginUiTarget}
+                            onOpenExternal={onOpenBrowserUrl}
+                          />
+                        ) : tab.type === "extension-logs" ? (
+                          <ExtensionLogsPane visible={isVisible && tab.id === contentActiveTabId} />
                         ) : tab.type === "plan-detail" ? (
                           <PlanDetailSidePane
                             tab={tab}
@@ -1200,7 +1279,7 @@ export function AnimatedSidePanePanel({
                         ) : tab.type === "workflow-actor-session" ? (
                           <WorkflowActorSessionSidePane
                             tab={tab}
-                            focused={isVisible && tab.id === visibleActiveTabId}
+                            focused={isVisible && tab.id === contentActiveTabId}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
                             onOpenFileLink={onOpenFileLink}
@@ -1208,7 +1287,7 @@ export function AnimatedSidePanePanel({
                         ) : tab.type === "workflow-workspace" ? (
                           <WorkflowWorkspaceSidePane
                             tab={tab}
-                            focused={isVisible && tab.id === visibleActiveTabId}
+                            focused={isVisible && tab.id === contentActiveTabId}
                             onOpenCodeViewer={onOpenCodeViewer}
                           />
                         ) : tab.type === "workflow-artifact" ? (
@@ -1245,14 +1324,22 @@ export function AnimatedSidePanePanel({
                             mobileOverlay={mobileOverlay}
                             canOpenLocalFileManager={Boolean(isDesktop)}
                             onNavigate={(source) => onNavigateFileManager(tab.id, source)}
+                            // 文件链接定位只执行一次：已执行的请求记在 code-viewer tab 上，预览据此不再滚动。
+                            {...(tab.type === "code-viewer"
+                              ? {
+                                  appliedFocusRequestId: tab.appliedFocusRequestId,
+                                  onFocusRequestApplied: (requestId: string) =>
+                                    onCodeViewerFocusRequestApplied(tab.id, requestId),
+                                }
+                              : {})}
                             onClose={() => onCloseTab(tab.id)}
-                            workspacePath={workspaceAbsPath}
+                            workspacePath={taskCwd ?? workspaceAbsPath}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
                             // inactive/窄条/resize 中的 code preview 不应继续让
                             // @pierre/diffs 的千行 Shadow DOM 参与布局；这里只裁剪 body，保留 tab/source/file state。
                             renderHeavyContent={shouldRenderPreviewPaneHeavyContent({
-                              isActiveTab: tab.id === visibleActiveTabId,
+                              isActiveTab: tab.id === contentActiveTabId,
                               // video/audio 原生全屏会触发 resize，resize settling
                               // 期间必须保持当前媒体节点挂载，否则浏览器会立即退出全屏。
                               isMediaPreview:
@@ -1267,7 +1354,7 @@ export function AnimatedSidePanePanel({
                           />
                         ) : tab.type === "git" ? (
                           <GitPane
-                            workspacePath={workspaceAbsPath}
+                            workspacePath={taskCwd ?? workspaceAbsPath}
                             workspaceIdentity={workspaceIdentity}
                             workspaceRemoteSessionId={workspaceRemoteSessionId}
                             gitState={gitState}
@@ -1326,10 +1413,11 @@ export function AnimatedSidePanePanel({
                                 }
                                 embedded
                                 onCreateTask={onCreateTask}
-                                workspacePath={workspaceAbsPath}
-                                workspaceIdentity={workspaceIdentity}
-                                remoteSessionId={workspaceRemoteSessionId}
-                                sessionId={activeTaskId}
+                                workspacePath={pluginUiTarget.workspacePath}
+                                workspaceIdentity={pluginUiTarget.workspaceIdentity}
+                                remoteSessionId={pluginUiTarget.remoteSessionId ?? undefined}
+                                sessionId={pluginUiTarget.sessionId}
+                                paneId={pluginUiTarget.paneId}
                                 isDesktop={isDesktop}
                                 isWindowsDesktop={isWindowsDesktop}
                                 isMacDesktop={isMacDesktop}
@@ -1343,7 +1431,7 @@ export function AnimatedSidePanePanel({
                               workspacePath={workspaceAbsPath}
                               workspaceIdentity={workspaceIdentity}
                               taskId={activeTaskId}
-                              enabled={isVisible && tab.id === visibleActiveTabId}
+                              enabled={isVisible && tab.id === contentActiveTabId}
                             />
                           </ServiceProvider>
                         ) : tab.type === "terminal" ? (
@@ -1351,15 +1439,15 @@ export function AnimatedSidePanePanel({
                             services={services}
                             sessionId={tab.id}
                             workspaceKey={workspaceKey}
-                            cwd={tab.cwd ?? workspaceAbsPath}
-                            isVisible={isVisible && tab.id === visibleActiveTabId}
+                            cwd={tab.cwd ?? taskCwd ?? workspaceAbsPath}
+                            isVisible={isVisible && tab.id === contentActiveTabId}
                             isWindowsDesktop={isWindowsDesktop}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                           />
                         ) : tab.type === "browser-permissions" ? (
                           <BrowserSitePermissionsPage
                             origin={tab.origin}
-                            isVisible={isVisible && tab.id === visibleActiveTabId}
+                            isVisible={isVisible && tab.id === contentActiveTabId}
                           />
                         ) : (
                           <HumanBrowserView
@@ -1368,11 +1456,16 @@ export function AnimatedSidePanePanel({
                             agentOpened={tab.agentOpened}
                             deferEmptyGuest
                             isResidencyRestore={tab.residency === "restoring"}
-                            isVisible={isVisible && isBrowserOpen && tab.id === visibleActiveTabId}
-                            isSelected={tab.id === visibleActiveTabId}
-                            isCurrentTask={tab.ownerTaskId === sidePaneOwnerId}
+                            isVisible={isVisible && isBrowserOpen && tab.id === contentActiveTabId}
+                            isSelected={tab.id === contentActiveTabId}
+                            isCurrentTask={currentTaskTabIds.has(tab.id)}
                             // restoring 只挂载不会提交 document 的 bootstrap URL，
                             // 由 main 独占 pageState/URL 恢复事务。
+                            automaticRestoreUrl={
+                              tab.residency === "restoring"
+                                ? (browserRestoreUrls[tab.id] ?? tab.initialUrl)
+                                : undefined
+                            }
                             initialUrl={
                               tab.residency === "restoring"
                                 ? undefined
@@ -1381,6 +1474,9 @@ export function AnimatedSidePanePanel({
                             faviconUrl={tab.faviconUrl}
                             workspacePath={workspaceAbsPath}
                             workspaceIdentity={workspaceIdentity}
+                            // 切换 workspace 的那次 commit 里 props 已是新 workspace，tabs 仍是旧的；
+                            // 读当前 workspace 会以错误 scope attach，触发 workspace-mismatch。
+                            workspaceKey={tab.workspaceKey ?? workspaceKey}
                             remoteSessionId={tab.remoteSessionId ?? workspaceRemoteSessionId}
                             residencyGeneration={tab.residencyGeneration}
                             sessionId={tab.ownerTaskId ?? "unscoped"}
@@ -1435,11 +1531,13 @@ export function AnimatedSidePanePanel({
 
   return (
     <>
-      {isVisible ? (
+      {isVisible && !fullView ? (
         <ResizableHandle
           data-workspace-side-pane-resize-handle="true"
           className={cn(
             WORKSPACE_VERTICAL_RESIZE_HANDLE_CLASS_NAME,
+            // 3px 间隙配 2px 指示线，固定 left:1px 会右偏 0.5px；沿用手柄 flex 居中。
+            "aria-[orientation=vertical]:w-[3px]",
             mobileStacked && "max-md:hidden",
           )}
         />
@@ -1459,7 +1557,7 @@ export function AnimatedSidePanePanel({
         // 收起后禁用面板 resize target，避免用户绕过显式开关从右侧边缘拖出面板。
         disabled={isResizeDisabled}
         className={cn(
-          "!overflow-hidden transition-opacity duration-200 ease-out",
+          "!overflow-hidden transition-opacity duration-200 ease-out motion-reduce:transition-none",
           mobileOverlay &&
             "max-md:!h-full max-md:!w-full max-md:!min-w-0 max-md:!max-w-none max-md:!flex-1 max-md:!basis-auto max-md:border-l",
           mobileStacked &&
