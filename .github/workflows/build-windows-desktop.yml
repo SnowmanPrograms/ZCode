@@ -108,7 +108,17 @@ jobs:
       # -> tsup/vite 生产构建 -> electron-builder（内置重试/心跳/镜像回退）
       # -> app.asar 运行时闭包与 native 边界校验 -> 体积审计。
       - name: Package Windows installer
-        run: pnpm bundle:desktop -- --os win --arch x64
+        shell: pwsh
+        run: |
+          # 由 pwsh 启动的 Node 会继承 PowerShell 7 的 PSModulePath；随后脚本调用
+          # powershell.exe (5.1) 解压 zip 时会误加载 PS7 的 Archive 模块，触发 .NET
+          # Framework 不支持的 ExtractToDirectory 重载。这里只保留系统自带模块路径。
+          $env:PSModulePath = @(
+            "$env:USERPROFILE\Documents\WindowsPowerShell\Modules",
+            "$env:ProgramFiles\WindowsPowerShell\Modules",
+            "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+          ) -join ';'
+          pnpm bundle:desktop -- --os win --arch x64
 
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
